@@ -1,0 +1,472 @@
+import os
+import sys
+import time
+import queue
+import shutil
+import signal
+import psutil
+import threading
+import subprocess
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+APP_TITLE = "Video Disc Converter"
+DVD_MB = 4480
+CD_MB = 700
+MIN_VIDEO_KBPS = 150
+MAX_MP4_WIDTH = 1280
+
+
+def resource_path(*parts):
+    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+        base = Path(sys._MEIPASS)
+    else:
+        base = Path(__file__).resolve().parent
+    return str(base.joinpath(*parts))
+
+
+def find_binary(name):
+    candidates = [
+        resource_path('codecs', name),
+        resource_path('ffmpeg', name),
+        resource_path(name),
+        shutil.which(Path(name).stem),
+        shutil.which(name),
+    ]
+    for c in candidates:
+        if c and Path(c).exists():
+            return str(Path(c))
+    return None
+
+
+def format_seconds(sec):
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def safe_float(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def run_capture(cmd):
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'Command failed')
+    return result.stdout.strip()
+
+
+def probe_media(ffprobe, input_file):
+    cmd = [
+        ffprobe, '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height:format=duration,size,bit_rate',
+        '-of', 'default=noprint_wrappers=1',
+        input_file
+    ]
+    out = run_capture(cmd)
+    data = {}
+    for line in out.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            data[k.strip()] = v.strip()
+    return {
+        'width': int(float(data.get('width', 0) or 0)),
+        'height': int(float(data.get('height', 0) or 0)),
+        'duration': safe_float(data.get('duration', 0)),
+        'size_bytes': int(float(data.get('size', 0) or 0)),
+        'bit_rate': safe_float(data.get('bit_rate', 0)),
+    }
+
+
+def compute_bitrates(target_mb, duration_sec):
+    target_bits = target_mb * 1024 * 1024 * 8
+    total_kbps = target_bits / duration_sec / 1000
+    if total_kbps >= 2500:
+        audio_kbps = 192
+    elif total_kbps >= 1100:
+        audio_kbps = 160
+    else:
+        audio_kbps = 128
+    video_kbps = max(MIN_VIDEO_KBPS, int(total_kbps - audio_kbps - 16))
+    return video_kbps, audio_kbps, total_kbps
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry('960x700')
+        self.minsize(860, 640)
+
+        self.ffmpeg = find_binary('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
+        self.ffprobe = find_binary('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+        self.worker = None
+        self.proc = None
+        self.stop_requested = False
+        self.msg_queue = queue.Queue()
+        self.start_time = None
+        self.duration = 0.0
+        self.pass_weight = 0.0
+        self.current_pass = 1
+
+        self.input_var = tk.StringVar()
+        self.output_dir_var = tk.StringVar(value=self.get_default_videos_dir())
+        self.output_name_var = tk.StringVar()
+        self.target_size_var = tk.StringVar(value='Custom MB')
+        self.custom_size_var = tk.StringVar(value='700')
+        self.source_size_var = tk.StringVar(value='Размер исходного файла: --')
+        self.mode_var = tk.StringVar(value='mp4')
+        self.status_var = tk.StringVar(value='Выберите видео и параметры.')
+        self.progress_var = tk.DoubleVar(value=0)
+        self.cpu_var = tk.StringVar(value='CPU: 0%')
+        self.ram_var = tk.StringVar(value='RAM: 0%')
+        self.eta_var = tk.StringVar(value='ETA: --:--')
+        self.details_var = tk.StringVar(value='')
+
+        self._build_ui()
+        self.after(250, self._poll_queue)
+        self.after(800, self._update_system_usage)
+        self.protocol('WM_DELETE_WINDOW', self.on_close)
+
+    def get_default_videos_dir(self):
+        home = Path.home()
+        if os.name == 'nt':
+            videos = home / 'Videos'
+            if videos.exists():
+                return str(videos)
+        return str(home)
+
+    def _build_ui(self):
+        pad = {'padx': 12, 'pady': 6}
+        main = ttk.Frame(self)
+        main.pack(fill='both', expand=True)
+
+        ttk.Label(main, text='Конвертация и сжатие видео до заданного размера', font=('Segoe UI', 15, 'bold')).pack(anchor='w', padx=12, pady=(12, 4))
+        ttk.Label(main, text='MP4 режим использует 2-pass кодирование для максимально возможного качества при заданном размере файла.').pack(anchor='w', padx=12, pady=(0, 10))
+
+        form = ttk.LabelFrame(main, text='Параметры')
+        form.pack(fill='x', padx=12, pady=6)
+
+        ttk.Label(form, text='Входной файл').grid(row=0, column=0, sticky='w', **pad)
+        ttk.Entry(form, textvariable=self.input_var, width=82).grid(row=0, column=1, sticky='ew', **pad)
+        ttk.Button(form, text='Выбрать', command=self.choose_input).grid(row=0, column=2, **pad)
+
+        ttk.Label(form, text='Папка сохранения').grid(row=1, column=0, sticky='w', **pad)
+        ttk.Entry(form, textvariable=self.output_dir_var, width=82).grid(row=1, column=1, sticky='ew', **pad)
+        ttk.Button(form, text='Выбрать', command=self.choose_output_dir).grid(row=1, column=2, **pad)
+
+        ttk.Label(form, text='Имя выходного файла').grid(row=2, column=0, sticky='w', **pad)
+        ttk.Entry(form, textvariable=self.output_name_var, width=82).grid(row=2, column=1, sticky='ew', **pad)
+
+        ttk.Label(form, text='Формат').grid(row=3, column=0, sticky='w', **pad)
+        fmt = ttk.Frame(form)
+        fmt.grid(row=3, column=1, sticky='w', **pad)
+        ttk.Radiobutton(fmt, text='MP4 H.264/AAC (2-pass)', value='mp4', variable=self.mode_var).pack(side='left', padx=(0, 12))
+        ttk.Radiobutton(fmt, text='MPEG-2 для DVD', value='dvd', variable=self.mode_var).pack(side='left')
+
+        ttk.Label(form, text='Желаемый размер').grid(row=4, column=0, sticky='w', **pad)
+        sizes = ttk.Frame(form)
+        sizes.grid(row=4, column=1, sticky='w', **pad)
+        ttk.Combobox(sizes, textvariable=self.target_size_var, state='readonly', width=14,
+                     values=['Custom MB', 'CD 700 MB', 'DVD 4.38 GB']).pack(side='left')
+        ttk.Entry(sizes, textvariable=self.custom_size_var, width=10).pack(side='left', padx=(10, 0))
+        ttk.Label(sizes, text='для Custom MB').pack(side='left', padx=(8, 14))
+        ttk.Label(sizes, textvariable=self.source_size_var).pack(side='left')
+
+        form.columnconfigure(1, weight=1)
+
+        actions = ttk.Frame(main)
+        actions.pack(fill='x', padx=12, pady=6)
+        ttk.Button(actions, text='Старт', command=self.start_conversion).pack(side='left')
+        ttk.Button(actions, text='Стоп', command=self.stop_conversion).pack(side='left', padx=8)
+
+        prog = ttk.LabelFrame(main, text='Прогресс')
+        prog.pack(fill='x', padx=12, pady=6)
+        ttk.Progressbar(prog, variable=self.progress_var, maximum=100).pack(fill='x', padx=12, pady=(12, 8))
+        ttk.Label(prog, textvariable=self.status_var).pack(anchor='w', padx=12)
+        ttk.Label(prog, textvariable=self.details_var).pack(anchor='w', padx=12, pady=(2, 6))
+        ttk.Label(prog, textvariable=self.eta_var).pack(anchor='w', padx=12, pady=(0, 12))
+
+        sysbox = ttk.LabelFrame(main, text='Системная загрузка')
+        sysbox.pack(fill='x', padx=12, pady=6)
+        ttk.Label(sysbox, textvariable=self.cpu_var, font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=12, pady=(12, 4))
+        ttk.Label(sysbox, textvariable=self.ram_var, font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=12, pady=(0, 12))
+
+        logbox = ttk.LabelFrame(main, text='Лог FFmpeg / диагностика')
+        logbox.pack(fill='both', expand=True, padx=12, pady=(6, 12))
+        self.log_text = tk.Text(logbox, height=12, wrap='word')
+        self.log_text.pack(fill='both', expand=True, padx=12, pady=12)
+        self.log_text.insert('1.0',
+            'Рекомендации:\n'
+            '• Для точного размера используйте MP4 H.264/AAC (2-pass).\n'
+            '• Положите ffmpeg.exe и ffprobe.exe рядом с проектом, либо в папку codecs/ или ffmpeg/.\n'
+            '• Желательно использовать полноценный FFmpeg build с libx264 и AAC.\n'
+            '• MPEG-2 для DVD менее точно попадает в размер, чем 2-pass MP4.\n'
+        )
+        self.log_text.configure(state='disabled')
+
+    def append_log(self, text):
+        self.log_text.configure(state='normal')
+        self.log_text.insert('end', text + '\n')
+        self.log_text.see('end')
+        self.log_text.configure(state='disabled')
+
+    def choose_input(self):
+        path = filedialog.askopenfilename(
+            title='Выберите видео',
+            filetypes=[('Видео', '*.mp4 *.mov *.m4v *.avi *.mkv *.3gp *.mts *.m2ts *.webm'), ('Все файлы', '*.*')]
+        )
+        if path:
+            self.input_var.set(path)
+            p = Path(path)
+            size_mb = p.stat().st_size / (1024 * 1024) if p.exists() else 0
+            self.source_size_var.set(f'Размер исходного файла: {size_mb:.1f} MB')
+            self.output_name_var.set(f'{p.stem}_compressed')
+
+    def choose_output_dir(self):
+        path = filedialog.askdirectory(title='Выберите папку сохранения')
+        if path:
+            self.output_dir_var.set(path)
+
+    def get_target_mb(self):
+        value = self.target_size_var.get()
+        if value == 'CD 700 MB':
+            return CD_MB
+        if value == 'DVD 4.38 GB':
+            return DVD_MB
+        return max(10, int(float(self.custom_size_var.get())))
+
+    def build_output_path(self):
+        out_dir = self.output_dir_var.get().strip()
+        out_name = self.output_name_var.get().strip()
+        if not out_name:
+            raise ValueError('Укажите имя выходного файла')
+        suffix = '.mpg' if self.mode_var.get() == 'dvd' else '.mp4'
+        return str(Path(out_dir) / f'{out_name}{suffix}')
+
+    def validate(self):
+        if not self.ffmpeg or not self.ffprobe:
+            raise ValueError('Не найден ffmpeg/ffprobe. Положите ffmpeg.exe и ffprobe.exe рядом с приложением, в папку codecs/ или ffmpeg/.')
+        if not self.input_var.get().strip():
+            raise ValueError('Выберите входной файл')
+        if not Path(self.input_var.get()).exists():
+            raise ValueError('Входной файл не найден')
+        out_dir = self.output_dir_var.get().strip()
+        if not out_dir:
+            raise ValueError('Выберите папку сохранения')
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        self.get_target_mb()
+        self.build_output_path()
+
+    def start_conversion(self):
+        if self.worker and self.worker.is_alive():
+            messagebox.showwarning(APP_TITLE, 'Конвертация уже выполняется.')
+            return
+        try:
+            self.validate()
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, str(e))
+            return
+
+        self.progress_var.set(0)
+        self.status_var.set('Подготовка...')
+        self.details_var.set('')
+        self.eta_var.set('ETA: --:--')
+        self.stop_requested = False
+        self.log_text.configure(state='normal')
+        self.log_text.delete('1.0', 'end')
+        self.log_text.configure(state='disabled')
+        self.worker = threading.Thread(target=self._convert_worker, daemon=True)
+        self.worker.start()
+
+    def stop_conversion(self):
+        self.stop_requested = True
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.send_signal(signal.SIGINT)
+            except Exception:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+        self.status_var.set('Остановка...')
+
+    def _notify_error(self, text):
+        self.msg_queue.put(('error', text[-4000:]))
+
+    def _run_ffmpeg_progress(self, cmd, pass_index=0, pass_count=1):
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, universal_newlines=True)
+        last_lines = []
+        for raw in self.proc.stdout:
+            line = raw.strip()
+            if line:
+                last_lines.append(line)
+                if len(last_lines) > 80:
+                    last_lines = last_lines[-80:]
+                self.msg_queue.put(('log', line))
+
+            if self.stop_requested:
+                break
+
+            if line.startswith('out_time_ms='):
+                val = line.split('=', 1)[1]
+                sec = safe_float(val) / 1000000.0
+                local_progress = min(1.0, sec / self.duration) if self.duration > 0 else 0
+                if pass_count == 2:
+                    overall = (0.45 * local_progress) if pass_index == 1 else (45 + 55 * local_progress)
+                else:
+                    overall = local_progress * 100
+                elapsed = max(0.1, time.time() - self.start_time)
+                speed = ((pass_index - 1) + local_progress) / elapsed if elapsed else 0
+                eta = int(((pass_count - (pass_index - 1) - local_progress) / speed)) if speed > 0 else 0
+                self.msg_queue.put(('progress', overall))
+                self.msg_queue.put(('status', f'Кодирование, проход {pass_index}/{pass_count}: {overall:.1f}%'))
+                self.msg_queue.put(('eta', f'ETA: {format_seconds(eta)}'))
+                self.msg_queue.put(('details', f'Обработано: {format_seconds(sec)} / {format_seconds(self.duration)}'))
+
+        code = self.proc.wait()
+        self.proc = None
+        return code, '\n'.join(last_lines)
+
+    def _convert_worker(self):
+        passlog = None
+        try:
+            input_file = self.input_var.get().strip()
+            output_file = self.build_output_path()
+            target_mb = self.get_target_mb()
+            info = probe_media(self.ffprobe, input_file)
+            self.duration = info['duration']
+            if self.duration <= 0:
+                raise RuntimeError('Не удалось определить длительность видео.')
+
+            if target_mb * 1024 * 1024 >= info['size_bytes'] and self.mode_var.get() == 'mp4':
+                self.msg_queue.put(('log', 'Предупреждение: целевой размер не меньше исходного. Качество может почти не измениться.'))
+
+            if self.mode_var.get() == 'dvd':
+                audio_kbps = 224
+                video_kbps, _, total_kbps = compute_bitrates(target_mb, self.duration)
+                self.msg_queue.put(('status', 'Подготовка DVD MPEG-2...'))
+                self.msg_queue.put(('details', f'Цель: {target_mb} MB, video bitrate: {video_kbps} kbps, audio bitrate: {audio_kbps} kbps'))
+                cmd = [
+                    self.ffmpeg, '-y', '-i', input_file,
+                    '-vf', 'scale=720:-2:force_original_aspect_ratio=decrease,setsar=1',
+                    '-c:v', 'mpeg2video', '-pix_fmt', 'yuv420p',
+                    '-b:v', f'{video_kbps}k', '-maxrate:v', f'{min(video_kbps + 1200, 9000)}k', '-bufsize:v', '1835k',
+                    '-c:a', 'mp2', '-b:a', f'{audio_kbps}k', '-ar', '48000',
+                    '-progress', 'pipe:1', '-nostats', output_file
+                ]
+                self.start_time = time.time()
+                code, passlog = self._run_ffmpeg_progress(cmd, 1, 1)
+                if code != 0:
+                    raise RuntimeError(passlog or 'FFmpeg завершился с ошибкой.')
+            else:
+                video_kbps, audio_kbps, total_kbps = compute_bitrates(target_mb, self.duration)
+                self.msg_queue.put(('status', 'Подготовка 2-pass MP4...'))
+                self.msg_queue.put(('details', f'Цель: {target_mb} MB, video bitrate: {video_kbps} kbps, audio bitrate: {audio_kbps} kbps'))
+
+                out_path = Path(output_file)
+                pass_dir = out_path.parent
+                pass_base = str(pass_dir / f'{out_path.stem}_ffmpeg2pass')
+                null_out = 'NUL' if os.name == 'nt' else '/dev/null'
+                scale_filter = f'scale={MAX_MP4_WIDTH}:-2:force_original_aspect_ratio=decrease'
+
+                pass1 = [
+                    self.ffmpeg, '-y', '-i', input_file,
+                    '-map', '0:v:0',
+                    '-vf', scale_filter,
+                    '-c:v', 'libx264', '-preset', 'veryslow', '-pix_fmt', 'yuv420p',
+                    '-b:v', f'{video_kbps}k',
+                    '-pass', '1', '-passlogfile', pass_base,
+                    '-an', '-f', 'mp4',
+                    '-progress', 'pipe:1', '-nostats', null_out
+                ]
+
+                pass2 = [
+                    self.ffmpeg, '-y', '-i', input_file,
+                    '-vf', scale_filter,
+                    '-c:v', 'libx264', '-preset', 'veryslow', '-pix_fmt', 'yuv420p',
+                    '-b:v', f'{video_kbps}k',
+                    '-pass', '2', '-passlogfile', pass_base,
+                    '-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2',
+                    '-movflags', '+faststart',
+                    '-progress', 'pipe:1', '-nostats', output_file
+                ]
+
+                self.start_time = time.time()
+                code1, log1 = self._run_ffmpeg_progress(pass1, 1, 2)
+                if code1 != 0:
+                    raise RuntimeError(log1 or 'Ошибка первого прохода FFmpeg.')
+                code2, log2 = self._run_ffmpeg_progress(pass2, 2, 2)
+                passlog = log2
+                if code2 != 0:
+                    raise RuntimeError(log2 or 'Ошибка второго прохода FFmpeg.')
+
+                for ext in ['-0.log', '-0.log.mbtree', '.log', '.log.mbtree']:
+                    try:
+                        f = Path(pass_base + ext)
+                        if f.exists():
+                            f.unlink()
+                    except Exception:
+                        pass
+
+            if self.stop_requested:
+                self.msg_queue.put(('status', 'Операция остановлена пользователем.'))
+                return
+
+            final_size = Path(output_file).stat().st_size / (1024 * 1024) if Path(output_file).exists() else 0
+            diff = final_size - target_mb
+            self.msg_queue.put(('progress', 100))
+            self.msg_queue.put(('status', 'Готово.'))
+            self.msg_queue.put(('details', f'Файл сохранен: {output_file} | Размер: {final_size:.1f} MB | Отклонение: {diff:+.1f} MB'))
+            self.msg_queue.put(('done', output_file))
+        except Exception as e:
+            self._notify_error(str(e))
+        finally:
+            self.proc = None
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, value = self.msg_queue.get_nowait()
+                if kind == 'progress':
+                    self.progress_var.set(value)
+                elif kind == 'status':
+                    self.status_var.set(value)
+                elif kind == 'eta':
+                    self.eta_var.set(value)
+                elif kind == 'details':
+                    self.details_var.set(value)
+                elif kind == 'log':
+                    self.append_log(value)
+                elif kind == 'error':
+                    self.status_var.set('Ошибка')
+                    self.append_log('ERROR: ' + value)
+                    messagebox.showerror(APP_TITLE, value)
+                elif kind == 'done':
+                    messagebox.showinfo(APP_TITLE, f'Конвертация завершена.\n{value}')
+        except queue.Empty:
+            pass
+        self.after(250, self._poll_queue)
+
+    def _update_system_usage(self):
+        self.cpu_var.set(f'CPU: {psutil.cpu_percent(interval=None):.0f}%')
+        self.ram_var.set(f'RAM: {psutil.virtual_memory().percent:.0f}%')
+        self.after(1000, self._update_system_usage)
+
+    def on_close(self):
+        if self.proc and self.proc.poll() is None:
+            if not messagebox.askyesno(APP_TITLE, 'Идет конвертация. Закрыть приложение?'):
+                return
+            self.stop_conversion()
+        self.destroy()
+
+
+if __name__ == '__main__':
+    app = App()
+    app.mainloop()
