@@ -14,8 +14,9 @@ from tkinter import ttk, filedialog, messagebox
 APP_TITLE = "Video Disc Converter"
 DVD_MB = 4480
 CD_MB = 700
-MIN_VIDEO_KBPS = 150
+MIN_VIDEO_KBPS = 120
 MAX_MP4_WIDTH = 1280
+TARGET_OVERSHOOT_MB = 1.0
 
 
 def resource_path(*parts):
@@ -88,32 +89,38 @@ def compute_bitrates(target_mb, duration_sec):
     target_bits = target_mb * 1024 * 1024 * 8
     total_kbps = target_bits / duration_sec / 1000
     if total_kbps >= 2500:
-        audio_kbps = 192
-    elif total_kbps >= 1100:
         audio_kbps = 160
-    else:
+    elif total_kbps >= 1200:
         audio_kbps = 128
-    video_kbps = max(MIN_VIDEO_KBPS, int(total_kbps - audio_kbps - 16))
+    else:
+        audio_kbps = 96
+    mux_overhead_kbps = 12
+    video_kbps = max(MIN_VIDEO_KBPS, int(total_kbps - audio_kbps - mux_overhead_kbps))
     return video_kbps, audio_kbps, total_kbps
+
+
+def get_recommended_threads():
+    cores = os.cpu_count() or 4
+    return max(2, min(8, cores))
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry('960x700')
-        self.minsize(860, 640)
+        self.geometry('1020x820')
+        self.minsize(920, 720)
 
-        self.ffmpeg = find_binary('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
-        self.ffprobe = find_binary('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+        exe_ffmpeg = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+        exe_ffprobe = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
+        self.ffmpeg = find_binary(exe_ffmpeg)
+        self.ffprobe = find_binary(exe_ffprobe)
         self.worker = None
         self.proc = None
         self.stop_requested = False
         self.msg_queue = queue.Queue()
         self.start_time = None
         self.duration = 0.0
-        self.pass_weight = 0.0
-        self.current_pass = 1
 
         self.input_var = tk.StringVar()
         self.output_dir_var = tk.StringVar(value=self.get_default_videos_dir())
@@ -121,13 +128,16 @@ class App(tk.Tk):
         self.target_size_var = tk.StringVar(value='Custom MB')
         self.custom_size_var = tk.StringVar(value='700')
         self.source_size_var = tk.StringVar(value='Размер исходного файла: --')
-        self.mode_var = tk.StringVar(value='mp4')
+        self.format_var = tk.StringVar(value='mp4')
+        self.compress_mode_var = tk.StringVar(value='1pass')
         self.status_var = tk.StringVar(value='Выберите видео и параметры.')
         self.progress_var = tk.DoubleVar(value=0)
         self.cpu_var = tk.StringVar(value='CPU: 0%')
         self.ram_var = tk.StringVar(value='RAM: 0%')
         self.eta_var = tk.StringVar(value='ETA: --:--')
         self.details_var = tk.StringVar(value='')
+        self.speed_mode_var = tk.StringVar(value='fast')
+        self.threads_var = tk.StringVar(value=str(get_recommended_threads()))
 
         self._build_ui()
         self.after(250, self._poll_queue)
@@ -146,10 +156,6 @@ class App(tk.Tk):
         pad = {'padx': 12, 'pady': 6}
         main = ttk.Frame(self)
         main.pack(fill='both', expand=True)
-
-        ttk.Label(main, text='Конвертация и сжатие видео до заданного размера', font=('Segoe UI', 15, 'bold')).pack(anchor='w', padx=12, pady=(12, 4))
-        ttk.Label(main, text='MP4 режим использует 2-pass кодирование для максимально возможного качества при заданном размере файла.').pack(anchor='w', padx=12, pady=(0, 10))
-
         form = ttk.LabelFrame(main, text='Параметры')
         form.pack(fill='x', padx=12, pady=6)
 
@@ -167,17 +173,34 @@ class App(tk.Tk):
         ttk.Label(form, text='Формат').grid(row=3, column=0, sticky='w', **pad)
         fmt = ttk.Frame(form)
         fmt.grid(row=3, column=1, sticky='w', **pad)
-        ttk.Radiobutton(fmt, text='MP4 H.264/AAC (2-pass)', value='mp4', variable=self.mode_var).pack(side='left', padx=(0, 12))
-        ttk.Radiobutton(fmt, text='MPEG-2 для DVD', value='dvd', variable=self.mode_var).pack(side='left')
+        ttk.Radiobutton(fmt, text='MP4 H.264/AAC', value='mp4', variable=self.format_var).pack(side='left', padx=(0, 12))
+        ttk.Radiobutton(fmt, text='MPEG-2 для DVD', value='dvd', variable=self.format_var).pack(side='left')
 
-        ttk.Label(form, text='Желаемый размер').grid(row=4, column=0, sticky='w', **pad)
+        ttk.Label(form, text='Режим сжатия').grid(row=4, column=0, sticky='w', **pad)
+        cmode = ttk.Frame(form)
+        cmode.grid(row=4, column=1, sticky='w', **pad)
+        ttk.Radiobutton(cmode, text='Быстрое (возможны отклонения от желаемого размера)', value='1pass', variable=self.compress_mode_var).pack(side='left', padx=(0, 12))
+        ttk.Radiobutton(cmode, text='Долгое (минимальные отклонения от желаемого размера)', value='2pass', variable=self.compress_mode_var).pack(side='left')
+
+        ttk.Label(form, text='Желаемый размер').grid(row=5, column=0, sticky='w', **pad)
         sizes = ttk.Frame(form)
-        sizes.grid(row=4, column=1, sticky='w', **pad)
+        sizes.grid(row=5, column=1, sticky='w', **pad)
+
         ttk.Combobox(sizes, textvariable=self.target_size_var, state='readonly', width=14,
                      values=['Custom MB', 'CD 700 MB', 'DVD 4.38 GB']).pack(side='left')
         ttk.Entry(sizes, textvariable=self.custom_size_var, width=10).pack(side='left', padx=(10, 0))
         ttk.Label(sizes, text='для Custom MB').pack(side='left', padx=(8, 14))
         ttk.Label(sizes, textvariable=self.source_size_var).pack(side='left')
+
+        ttk.Label(form, text='Скорость сжатия').grid(row=6, column=0, sticky='w', **pad)
+        speed = ttk.Frame(form)
+        speed.grid(row=6, column=1, sticky='w', **pad)
+
+        ttk.Radiobutton(speed, text='Быстро', value='fast', variable=self.speed_mode_var).pack(side='left', padx=(0, 10))
+        ttk.Radiobutton(speed, text='Баланс', value='balanced', variable=self.speed_mode_var).pack(side='left', padx=(0, 10))
+        ttk.Radiobutton(speed, text='Качество', value='quality', variable=self.speed_mode_var).pack(side='left', padx=(0, 16))
+        ttk.Label(speed, text='Потоки CPU').pack(side='left')
+        ttk.Entry(speed, textvariable=self.threads_var, width=6).pack(side='left', padx=(8, 0))
 
         form.columnconfigure(1, weight=1)
 
@@ -185,6 +208,7 @@ class App(tk.Tk):
         actions.pack(fill='x', padx=12, pady=6)
         ttk.Button(actions, text='Старт', command=self.start_conversion).pack(side='left')
         ttk.Button(actions, text='Стоп', command=self.stop_conversion).pack(side='left', padx=8)
+        ttk.Button(actions, text='Копировать лог', command=self.copy_logs).pack(side='left', padx=8)
 
         prog = ttk.LabelFrame(main, text='Прогресс')
         prog.pack(fill='x', padx=12, pady=6)
@@ -198,18 +222,49 @@ class App(tk.Tk):
         ttk.Label(sysbox, textvariable=self.cpu_var, font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=12, pady=(12, 4))
         ttk.Label(sysbox, textvariable=self.ram_var, font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=12, pady=(0, 12))
 
+        notes = ttk.LabelFrame(main, text='Описание режимов')
+        notes.pack(fill='x', padx=12, pady=6)
+        notes_text = tk.Text(notes, height=9, wrap='word')
+        notes_text.pack(fill='both', expand=True, padx=12, pady=12)
+        notes_text.insert('1.0',
+            'Быстрое сжатие (1-pass) — один проход. Быстрее, но менее точно попадает в заданный размер.\n\n'
+            'Точное сжатие (2-pass) — два прохода. Медленнее, но точнее попадает в желаемый размер, потому что первый проход собирает статистику, а второй кодирует по ней.\n\n'
+            'Быстро → preset=faster\n'
+            'Кодек работает более грубо, но быстрее. Подходит для старых CPU (например, i5 3rd gen), когда важнее скорость, чем идеальная эффективность.\n\n'
+            'Баланс → preset=fast\n'
+            'Компромисс между скоростью и качеством. Часто это разумный баланс для повседневного использования.\n\n'
+            'Качество → preset=slow\n'
+            'Кодек делает больше вычислений, тщательнее ищет оптимальное сжатие; кодирование идёт заметно медленнее, но чуть лучше экономит битрейт при том же качестве или даёт чуть лучше качество при том же битрейте.\n'
+        )
+        notes_text.configure(state='disabled')
+
         logbox = ttk.LabelFrame(main, text='Лог FFmpeg / диагностика')
         logbox.pack(fill='both', expand=True, padx=12, pady=(6, 12))
-        self.log_text = tk.Text(logbox, height=12, wrap='word')
+        self.log_text = tk.Text(logbox, height=14, wrap='word')
         self.log_text.pack(fill='both', expand=True, padx=12, pady=12)
-        self.log_text.insert('1.0',
-            'Рекомендации:\n'
-            '• Для точного размера используйте MP4 H.264/AAC (2-pass).\n'
-            '• Положите ffmpeg.exe и ffprobe.exe рядом с проектом, либо в папку codecs/ или ffmpeg/.\n'
-            '• Желательно использовать полноценный FFmpeg build с libx264 и AAC.\n'
-            '• MPEG-2 для DVD менее точно попадает в размер, чем 2-pass MP4.\n'
-        )
+        self.log_text.insert('1.0', 'Здесь будет вывод FFmpeg.\n')
         self.log_text.configure(state='disabled')
+
+    def get_threads(self):
+        try:
+            return max(1, min(16, int(self.threads_var.get())))
+        except Exception:
+            return get_recommended_threads()
+
+    def get_preset(self):
+        mode = self.speed_mode_var.get()
+        if mode == 'fast':
+            return 'faster'
+        if mode == 'quality':
+            return 'slow'
+        return 'fast'
+
+    def copy_logs(self):
+        text = self.log_text.get('1.0', 'end').strip()
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        messagebox.showinfo(APP_TITLE, 'Лог скопирован в буфер обмена.')
 
     def append_log(self, text):
         self.log_text.configure(state='normal')
@@ -247,7 +302,7 @@ class App(tk.Tk):
         out_name = self.output_name_var.get().strip()
         if not out_name:
             raise ValueError('Укажите имя выходного файла')
-        suffix = '.mpg' if self.mode_var.get() == 'dvd' else '.mp4'
+        suffix = '.mpg' if self.format_var.get() == 'dvd' else '.mp4'
         return str(Path(out_dir) / f'{out_name}{suffix}')
 
     def validate(self):
@@ -298,17 +353,17 @@ class App(tk.Tk):
         self.status_var.set('Остановка...')
 
     def _notify_error(self, text):
-        self.msg_queue.put(('error', text[-4000:]))
+        self.msg_queue.put(('error', text[-5000:]))
 
-    def _run_ffmpeg_progress(self, cmd, pass_index=0, pass_count=1):
+    def _run_ffmpeg_progress(self, cmd, pass_index=1, total_passes=1):
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, universal_newlines=True)
         last_lines = []
         for raw in self.proc.stdout:
             line = raw.strip()
             if line:
                 last_lines.append(line)
-                if len(last_lines) > 80:
-                    last_lines = last_lines[-80:]
+                if len(last_lines) > 150:
+                    last_lines = last_lines[-150:]
                 self.msg_queue.put(('log', line))
 
             if self.stop_requested:
@@ -318,15 +373,13 @@ class App(tk.Tk):
                 val = line.split('=', 1)[1]
                 sec = safe_float(val) / 1000000.0
                 local_progress = min(1.0, sec / self.duration) if self.duration > 0 else 0
-                if pass_count == 2:
-                    overall = (0.45 * local_progress) if pass_index == 1 else (45 + 55 * local_progress)
-                else:
-                    overall = local_progress * 100
+                overall = ((pass_index - 1) + local_progress) / total_passes * 100
                 elapsed = max(0.1, time.time() - self.start_time)
-                speed = ((pass_index - 1) + local_progress) / elapsed if elapsed else 0
-                eta = int(((pass_count - (pass_index - 1) - local_progress) / speed)) if speed > 0 else 0
+                completed_virtual = (pass_index - 1) + local_progress
+                speed = completed_virtual / elapsed if elapsed else 0
+                eta = int((total_passes - completed_virtual) / speed) if speed > 0 else 0
                 self.msg_queue.put(('progress', overall))
-                self.msg_queue.put(('status', f'Кодирование, проход {pass_index}/{pass_count}: {overall:.1f}%'))
+                self.msg_queue.put(('status', f'Кодирование, проход {pass_index}/{total_passes}: {overall:.1f}%'))
                 self.msg_queue.put(('eta', f'ETA: {format_seconds(eta)}'))
                 self.msg_queue.put(('details', f'Обработано: {format_seconds(sec)} / {format_seconds(self.duration)}'))
 
@@ -334,8 +387,26 @@ class App(tk.Tk):
         self.proc = None
         return code, '\n'.join(last_lines)
 
+    def _cleanup_pass_logs(self, pass_base):
+        for ext in ['-0.log', '-0.log.mbtree', '.log', '.log.mbtree']:
+            try:
+                f = Path(pass_base + ext)
+                if f.exists():
+                    f.unlink()
+            except Exception:
+                pass
+
+    def _build_mp4_common(self, video_kbps, preset, threads):
+        return [
+            '-vf', f'scale={MAX_MP4_WIDTH}:-2:force_original_aspect_ratio=decrease',
+            '-c:v', 'libx264',
+            '-preset', preset,
+            '-pix_fmt', 'yuv420p',
+            '-threads', str(threads),
+            '-b:v', f'{video_kbps}k'
+        ]
+
     def _convert_worker(self):
-        passlog = None
         try:
             input_file = self.input_var.get().strip()
             output_file = self.build_output_path()
@@ -345,75 +416,115 @@ class App(tk.Tk):
             if self.duration <= 0:
                 raise RuntimeError('Не удалось определить длительность видео.')
 
-            if target_mb * 1024 * 1024 >= info['size_bytes'] and self.mode_var.get() == 'mp4':
-                self.msg_queue.put(('log', 'Предупреждение: целевой размер не меньше исходного. Качество может почти не измениться.'))
+            preset = self.get_preset()
+            threads = self.get_threads()
+            self.msg_queue.put(('log', f'Используется preset={preset}, threads={threads}, mode={self.compress_mode_var.get()}'))
 
-            if self.mode_var.get() == 'dvd':
+            if self.format_var.get() == 'dvd':
                 audio_kbps = 224
-                video_kbps, _, total_kbps = compute_bitrates(target_mb, self.duration)
-                self.msg_queue.put(('status', 'Подготовка DVD MPEG-2...'))
-                self.msg_queue.put(('details', f'Цель: {target_mb} MB, video bitrate: {video_kbps} kbps, audio bitrate: {audio_kbps} kbps'))
+                video_kbps, _, _ = compute_bitrates(target_mb, self.duration)
                 cmd = [
                     self.ffmpeg, '-y', '-i', input_file,
                     '-vf', 'scale=720:-2:force_original_aspect_ratio=decrease,setsar=1',
-                    '-c:v', 'mpeg2video', '-pix_fmt', 'yuv420p',
+                    '-c:v', 'mpeg2video', '-pix_fmt', 'yuv420p', '-threads', str(threads),
                     '-b:v', f'{video_kbps}k', '-maxrate:v', f'{min(video_kbps + 1200, 9000)}k', '-bufsize:v', '1835k',
                     '-c:a', 'mp2', '-b:a', f'{audio_kbps}k', '-ar', '48000',
                     '-progress', 'pipe:1', '-nostats', output_file
                 ]
                 self.start_time = time.time()
-                code, passlog = self._run_ffmpeg_progress(cmd, 1, 1)
+                code, logtxt = self._run_ffmpeg_progress(cmd, 1, 1)
                 if code != 0:
-                    raise RuntimeError(passlog or 'FFmpeg завершился с ошибкой.')
+                    raise RuntimeError(logtxt or 'FFmpeg завершился с ошибкой.')
             else:
-                video_kbps, audio_kbps, total_kbps = compute_bitrates(target_mb, self.duration)
-                self.msg_queue.put(('status', 'Подготовка 2-pass MP4...'))
+                video_kbps, audio_kbps, _ = compute_bitrates(target_mb, self.duration)
+                common = self._build_mp4_common(video_kbps, preset, threads)
                 self.msg_queue.put(('details', f'Цель: {target_mb} MB, video bitrate: {video_kbps} kbps, audio bitrate: {audio_kbps} kbps'))
 
-                out_path = Path(output_file)
-                pass_dir = out_path.parent
-                pass_base = str(pass_dir / f'{out_path.stem}_ffmpeg2pass')
-                null_out = 'NUL' if os.name == 'nt' else '/dev/null'
-                scale_filter = f'scale={MAX_MP4_WIDTH}:-2:force_original_aspect_ratio=decrease'
+                if self.compress_mode_var.get() == '1pass':
+                    cmd = [
+                        self.ffmpeg, '-y', '-i', input_file,
+                        *common,
+                        '-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2',
+                        '-movflags', '+faststart',
+                        '-progress', 'pipe:1', '-nostats', output_file
+                    ]
+                    self.start_time = time.time()
+                    code, logtxt = self._run_ffmpeg_progress(cmd, 1, 1)
+                    if code != 0:
+                        raise RuntimeError(logtxt or 'Ошибка 1-pass FFmpeg.')
+                else:
+                    out_path = Path(output_file)
+                    pass_base = str(out_path.parent / f'{out_path.stem}_ffmpeg2pass')
+                    null_out = 'NUL' if os.name == 'nt' else '/dev/null'
+                    pass1 = [
+                        self.ffmpeg, '-y', '-i', input_file,
+                        '-map', '0:v:0',
+                        *common,
+                        '-pass', '1', '-passlogfile', pass_base,
+                        '-an', '-f', 'mp4',
+                        '-progress', 'pipe:1', '-nostats', null_out
+                    ]
+                    pass2 = [
+                        self.ffmpeg, '-y', '-i', input_file,
+                        *common,
+                        '-pass', '2', '-passlogfile', pass_base,
+                        '-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2',
+                        '-movflags', '+faststart',
+                        '-progress', 'pipe:1', '-nostats', output_file
+                    ]
+                    self.start_time = time.time()
+                    code1, log1 = self._run_ffmpeg_progress(pass1, 1, 2)
+                    if code1 != 0:
+                        raise RuntimeError(log1 or 'Ошибка первого прохода FFmpeg.')
+                    code2, log2 = self._run_ffmpeg_progress(pass2, 2, 2)
+                    if code2 != 0:
+                        raise RuntimeError(log2 or 'Ошибка второго прохода FFmpeg.')
 
-                pass1 = [
-                    self.ffmpeg, '-y', '-i', input_file,
-                    '-map', '0:v:0',
-                    '-vf', scale_filter,
-                    '-c:v', 'libx264', '-preset', 'veryslow', '-pix_fmt', 'yuv420p',
-                    '-b:v', f'{video_kbps}k',
-                    '-pass', '1', '-passlogfile', pass_base,
-                    '-an', '-f', 'mp4',
-                    '-progress', 'pipe:1', '-nostats', null_out
-                ]
+                    final_size = Path(output_file).stat().st_size / (1024 * 1024) if Path(output_file).exists() else 0
+                    overshoot = final_size - target_mb
+                    if overshoot > TARGET_OVERSHOOT_MB:
+                        self.msg_queue.put(('log', f'Автокоррекция: файл вышел больше цели на {overshoot:.2f} MB'))
+                        correction_ratio = target_mb / final_size if final_size > 0 else 1.0
+                        corrected_video_kbps = max(MIN_VIDEO_KBPS, int(video_kbps * correction_ratio * 0.995))
+                        corrected_output = str(out_path.with_name(out_path.stem + '_tmp_corrected' + out_path.suffix))
+                        self._cleanup_pass_logs(pass_base)
+                        common2 = self._build_mp4_common(corrected_video_kbps, preset, threads)
+                        pass1c = [
+                            self.ffmpeg, '-y', '-i', input_file,
+                            '-map', '0:v:0',
+                            *common2,
+                            '-pass', '1', '-passlogfile', pass_base,
+                            '-an', '-f', 'mp4',
+                            '-progress', 'pipe:1', '-nostats', null_out
+                        ]
+                        pass2c = [
+                            self.ffmpeg, '-y', '-i', input_file,
+                            *common2,
+                            '-pass', '2', '-passlogfile', pass_base,
+                            '-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2',
+                            '-movflags', '+faststart',
+                            '-progress', 'pipe:1', '-nostats', corrected_output
+                        ]
+                        code1c, log1c = self._run_ffmpeg_progress(pass1c, 1, 2)
+                        if code1c != 0:
+                            raise RuntimeError(log1c or 'Ошибка корректирующего прохода 1.')
+                        code2c, log2c = self._run_ffmpeg_progress(pass2c, 2, 2)
+                        if code2c != 0:
+                            raise RuntimeError(log2c or 'Ошибка корректирующего прохода 2.')
+                        corrected_size = Path(corrected_output).stat().st_size / (1024 * 1024) if Path(corrected_output).exists() else 0
+                        if corrected_size <= final_size and Path(corrected_output).exists():
+                            try:
+                                Path(output_file).unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            Path(corrected_output).replace(output_file)
+                        else:
+                            try:
+                                Path(corrected_output).unlink(missing_ok=True)
+                            except Exception:
+                                pass
 
-                pass2 = [
-                    self.ffmpeg, '-y', '-i', input_file,
-                    '-vf', scale_filter,
-                    '-c:v', 'libx264', '-preset', 'veryslow', '-pix_fmt', 'yuv420p',
-                    '-b:v', f'{video_kbps}k',
-                    '-pass', '2', '-passlogfile', pass_base,
-                    '-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2',
-                    '-movflags', '+faststart',
-                    '-progress', 'pipe:1', '-nostats', output_file
-                ]
-
-                self.start_time = time.time()
-                code1, log1 = self._run_ffmpeg_progress(pass1, 1, 2)
-                if code1 != 0:
-                    raise RuntimeError(log1 or 'Ошибка первого прохода FFmpeg.')
-                code2, log2 = self._run_ffmpeg_progress(pass2, 2, 2)
-                passlog = log2
-                if code2 != 0:
-                    raise RuntimeError(log2 or 'Ошибка второго прохода FFmpeg.')
-
-                for ext in ['-0.log', '-0.log.mbtree', '.log', '.log.mbtree']:
-                    try:
-                        f = Path(pass_base + ext)
-                        if f.exists():
-                            f.unlink()
-                    except Exception:
-                        pass
+                    self._cleanup_pass_logs(pass_base)
 
             if self.stop_requested:
                 self.msg_queue.put(('status', 'Операция остановлена пользователем.'))
