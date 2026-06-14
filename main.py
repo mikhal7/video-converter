@@ -11,7 +11,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-APP_TITLE = "Video Disc Converter"
+APP_TITLE = "Video Compressor"
 DVD_MB = 4480
 CD_MB = 700
 MIN_VIDEO_KBPS = 120
@@ -108,8 +108,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry('1020x820')
-        self.minsize(920, 720)
+        self._fit_to_screen(default_w=1120, default_h=860, min_w=960, min_h=700)
 
         exe_ffmpeg = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
         exe_ffprobe = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
@@ -144,6 +143,19 @@ class App(tk.Tk):
         self.after(800, self._update_system_usage)
         self.protocol('WM_DELETE_WINDOW', self.on_close)
 
+    def _fit_to_screen(self, default_w=1120, default_h=860, min_w=960, min_h=700):
+        self.update_idletasks()
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        margin_w = 40
+        margin_h = 80
+        width = min(default_w, max(min_w, sw - margin_w))
+        height = min(default_h, max(min_h, sh - margin_h))
+        x = max(0, (sw - width) // 2)
+        y = max(0, (sh - height) // 2)
+        self.geometry(f'{width}x{height}+{x}+{y}')
+        self.minsize(min(min_w, sw), min(min_h, sh))
+
     def get_default_videos_dir(self):
         home = Path.home()
         if os.name == 'nt':
@@ -153,41 +165,61 @@ class App(tk.Tk):
         return str(home)
 
     def _build_ui(self):
-        pad = {'padx': 12, 'pady': 6}
+        pad = {'padx': 10, 'pady': 5}
+
         main = ttk.Frame(self)
         main.pack(fill='both', expand=True)
+
+        header = ttk.Frame(main)
+        header.pack(fill='x', padx=10, pady=(8, 4))
+        ttk.Label(header, text='Конвертация и сжатие видео', font=('Segoe UI', 14, 'bold')).pack(anchor='w')
+
         form = ttk.LabelFrame(main, text='Параметры')
-        form.pack(fill='x', padx=12, pady=6)
+        form.pack(fill='x', padx=10, pady=4)
 
         ttk.Label(form, text='Входной файл').grid(row=0, column=0, sticky='w', **pad)
-        ttk.Entry(form, textvariable=self.input_var, width=82).grid(row=0, column=1, sticky='ew', **pad)
+        ttk.Entry(form, textvariable=self.input_var).grid(row=0, column=1, sticky='ew', **pad)
         ttk.Button(form, text='Выбрать', command=self.choose_input).grid(row=0, column=2, **pad)
 
         ttk.Label(form, text='Папка сохранения').grid(row=1, column=0, sticky='w', **pad)
-        ttk.Entry(form, textvariable=self.output_dir_var, width=82).grid(row=1, column=1, sticky='ew', **pad)
+        ttk.Entry(form, textvariable=self.output_dir_var).grid(row=1, column=1, sticky='ew', **pad)
         ttk.Button(form, text='Выбрать', command=self.choose_output_dir).grid(row=1, column=2, **pad)
 
         ttk.Label(form, text='Имя выходного файла').grid(row=2, column=0, sticky='w', **pad)
-        ttk.Entry(form, textvariable=self.output_name_var, width=82).grid(row=2, column=1, sticky='ew', **pad)
+        ttk.Entry(form, textvariable=self.output_name_var).grid(row=2, column=1, sticky='ew', **pad)
 
         ttk.Label(form, text='Формат').grid(row=3, column=0, sticky='w', **pad)
         fmt = ttk.Frame(form)
         fmt.grid(row=3, column=1, sticky='w', **pad)
-        ttk.Radiobutton(fmt, text='MP4 H.264/AAC', value='mp4', variable=self.format_var).pack(side='left', padx=(0, 12))
+        ttk.Radiobutton(fmt, text='MP4 H.264/AAC', value='mp4', variable=self.format_var).pack(side='left', padx=(0, 10))
         ttk.Radiobutton(fmt, text='MPEG-2 для DVD', value='dvd', variable=self.format_var).pack(side='left')
 
         ttk.Label(form, text='Режим сжатия').grid(row=4, column=0, sticky='w', **pad)
         cmode = ttk.Frame(form)
         cmode.grid(row=4, column=1, sticky='w', **pad)
-        ttk.Radiobutton(cmode, text='Быстрое (возможны отклонения от желаемого размера)', value='1pass', variable=self.compress_mode_var).pack(side='left', padx=(0, 12))
-        ttk.Radiobutton(cmode, text='Долгое (минимальные отклонения от желаемого размера)', value='2pass', variable=self.compress_mode_var).pack(side='left')
+        ttk.Radiobutton(
+            cmode,
+            text='Быстрое (возможны отклонения от желаемого размера)',
+            value='1pass',
+            variable=self.compress_mode_var
+        ).pack(side='left', padx=(0, 10))
+        ttk.Radiobutton(
+            cmode,
+            text='Долгое (минимальные отклонения от желаемого размера)',
+            value='2pass',
+            variable=self.compress_mode_var
+        ).pack(side='left')
 
         ttk.Label(form, text='Желаемый размер').grid(row=5, column=0, sticky='w', **pad)
         sizes = ttk.Frame(form)
         sizes.grid(row=5, column=1, sticky='w', **pad)
-
-        ttk.Combobox(sizes, textvariable=self.target_size_var, state='readonly', width=14,
-                     values=['Custom MB', 'CD 700 MB', 'DVD 4.38 GB']).pack(side='left')
+        ttk.Combobox(
+            sizes,
+            textvariable=self.target_size_var,
+            state='readonly',
+            width=14,
+            values=['Custom MB', 'CD 700 MB', 'DVD 4.38 GB']
+        ).pack(side='left')
         ttk.Entry(sizes, textvariable=self.custom_size_var, width=10).pack(side='left', padx=(10, 0))
         ttk.Label(sizes, text='для Custom MB').pack(side='left', padx=(8, 14))
         ttk.Label(sizes, textvariable=self.source_size_var).pack(side='left')
@@ -195,38 +227,65 @@ class App(tk.Tk):
         ttk.Label(form, text='Скорость сжатия').grid(row=6, column=0, sticky='w', **pad)
         speed = ttk.Frame(form)
         speed.grid(row=6, column=1, sticky='w', **pad)
-
         ttk.Radiobutton(speed, text='Быстро', value='fast', variable=self.speed_mode_var).pack(side='left', padx=(0, 10))
         ttk.Radiobutton(speed, text='Баланс', value='balanced', variable=self.speed_mode_var).pack(side='left', padx=(0, 10))
-        ttk.Radiobutton(speed, text='Качество', value='quality', variable=self.speed_mode_var).pack(side='left', padx=(0, 16))
+        ttk.Radiobutton(speed, text='Качество', value='quality', variable=self.speed_mode_var).pack(side='left', padx=(0, 14))
         ttk.Label(speed, text='Потоки CPU').pack(side='left')
         ttk.Entry(speed, textvariable=self.threads_var, width=6).pack(side='left', padx=(8, 0))
 
         form.columnconfigure(1, weight=1)
 
-        actions = ttk.Frame(main)
-        actions.pack(fill='x', padx=12, pady=6)
+        top_controls = ttk.Frame(main)
+        top_controls.pack(fill='x', padx=10, pady=4)
+
+        actions = ttk.Frame(top_controls)
+        actions.pack(side='left', anchor='w')
+
         ttk.Button(actions, text='Старт', command=self.start_conversion).pack(side='left')
         ttk.Button(actions, text='Стоп', command=self.stop_conversion).pack(side='left', padx=8)
         ttk.Button(actions, text='Копировать лог', command=self.copy_logs).pack(side='left', padx=8)
 
+        sysbox = ttk.LabelFrame(top_controls, text='Системная загрузка')
+        sysbox.pack(side='right', anchor='e')
+
+        ttk.Label(
+            sysbox,
+            textvariable=self.cpu_var,
+            font=('Segoe UI', 10, 'bold')
+        ).pack(side='left', padx=(10, 8), pady=8)
+
+        ttk.Label(
+            sysbox,
+            textvariable=self.ram_var,
+            font=('Segoe UI', 10, 'bold')
+        ).pack(side='left', padx=(0, 10), pady=8)
+
         prog = ttk.LabelFrame(main, text='Прогресс')
-        prog.pack(fill='x', padx=12, pady=6)
-        ttk.Progressbar(prog, variable=self.progress_var, maximum=100).pack(fill='x', padx=12, pady=(12, 8))
-        ttk.Label(prog, textvariable=self.status_var).pack(anchor='w', padx=12)
-        ttk.Label(prog, textvariable=self.details_var).pack(anchor='w', padx=12, pady=(2, 6))
-        ttk.Label(prog, textvariable=self.eta_var).pack(anchor='w', padx=12, pady=(0, 12))
+        prog.pack(fill='x', padx=10, pady=4)
+        ttk.Progressbar(prog, variable=self.progress_var, maximum=100).pack(fill='x', padx=10, pady=(10, 6))
+        ttk.Label(prog, textvariable=self.status_var).pack(anchor='w', padx=10)
+        ttk.Label(prog, textvariable=self.details_var).pack(anchor='w', padx=10, pady=(2, 4))
+        ttk.Label(prog, textvariable=self.eta_var).pack(anchor='w', padx=10, pady=(0, 10))
 
-        sysbox = ttk.LabelFrame(main, text='Системная загрузка')
-        sysbox.pack(fill='x', padx=12, pady=6)
-        ttk.Label(sysbox, textvariable=self.cpu_var, font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=12, pady=(12, 4))
-        ttk.Label(sysbox, textvariable=self.ram_var, font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=12, pady=(0, 12))
+        middle = ttk.Frame(main)
+        middle.pack(fill='both', expand=True, padx=10, pady=4)
+        middle.columnconfigure(0, weight=1)
+        middle.columnconfigure(1, weight=1)
+        middle.rowconfigure(0, weight=1)
 
-        notes = ttk.LabelFrame(main, text='Описание режимов')
-        notes.pack(fill='x', padx=12, pady=6)
-        notes_text = tk.Text(notes, height=9, wrap='word')
-        notes_text.pack(fill='both', expand=True, padx=12, pady=12)
-        notes_text.insert('1.0',
+        notes = ttk.LabelFrame(middle, text='Описание режимов')
+        notes.grid(row=0, column=0, sticky='nsew', padx=(0, 5))
+        notes.rowconfigure(0, weight=1)
+        notes.columnconfigure(0, weight=1)
+
+        notes_text = tk.Text(notes, wrap='word', height=10)
+        notes_scroll = ttk.Scrollbar(notes, orient='vertical', command=notes_text.yview)
+        notes_text.configure(yscrollcommand=notes_scroll.set)
+        notes_text.grid(row=0, column=0, sticky='nsew', padx=(10, 0), pady=10)
+        notes_scroll.grid(row=0, column=1, sticky='ns', padx=(0, 10), pady=10)
+
+        notes_text.insert(
+            '1.0',
             'Быстрое сжатие (1-pass) — один проход. Быстрее, но менее точно попадает в заданный размер.\n\n'
             'Точное сжатие (2-pass) — два прохода. Медленнее, но точнее попадает в желаемый размер, потому что первый проход собирает статистику, а второй кодирует по ней.\n\n'
             'Быстро → preset=faster\n'
@@ -234,14 +293,27 @@ class App(tk.Tk):
             'Баланс → preset=fast\n'
             'Компромисс между скоростью и качеством. Часто это разумный баланс для повседневного использования.\n\n'
             'Качество → preset=slow\n'
-            'Кодек делает больше вычислений, тщательнее ищет оптимальное сжатие; кодирование идёт заметно медленнее, но чуть лучше экономит битрейт при том же качестве или даёт чуть лучше качество при том же битрейте.\n'
+            'Кодек делает больше вычислений, тщательнее ищет оптимальное сжатие; кодирование идёт заметно медленнее, но чуть лучше экономит битрейт при том же качестве или даёт чуть лучше качество при том же битрейте.\n\n'
+            'Подсказка: если важна скорость на старом ПК, выбирайте 1-pass и профиль Быстро. Если важнее точность размера для CD/DVD, используйте 2-pass.'
         )
         notes_text.configure(state='disabled')
 
-        logbox = ttk.LabelFrame(main, text='Лог FFmpeg / диагностика')
-        logbox.pack(fill='both', expand=True, padx=12, pady=(6, 12))
-        self.log_text = tk.Text(logbox, height=14, wrap='word')
-        self.log_text.pack(fill='both', expand=True, padx=12, pady=12)
+        right = ttk.Frame(middle)
+        right.grid(row=0, column=1, sticky='nsew', padx=(5, 0))
+        right.rowconfigure(1, weight=1)
+        right.columnconfigure(0, weight=1)
+
+        logbox = ttk.LabelFrame(right, text='Лог FFmpeg / диагностика')
+        logbox.grid(row=1, column=0, sticky='nsew')
+        logbox.rowconfigure(0, weight=1)
+        logbox.columnconfigure(0, weight=1)
+
+        self.log_text = tk.Text(logbox, wrap='word', height=12)
+        log_scroll = ttk.Scrollbar(logbox, orient='vertical', command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.grid(row=0, column=0, sticky='nsew', padx=(10, 0), pady=10)
+        log_scroll.grid(row=0, column=1, sticky='ns', padx=(0, 10), pady=10)
+
         self.log_text.insert('1.0', 'Здесь будет вывод FFmpeg.\n')
         self.log_text.configure(state='disabled')
 
@@ -356,8 +428,15 @@ class App(tk.Tk):
         self.msg_queue.put(('error', text[-5000:]))
 
     def _run_ffmpeg_progress(self, cmd, pass_index=1, total_passes=1):
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, universal_newlines=True)
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            universal_newlines=True
+        )
         last_lines = []
+
         for raw in self.proc.stdout:
             line = raw.strip()
             if line:
@@ -456,6 +535,7 @@ class App(tk.Tk):
                     out_path = Path(output_file)
                     pass_base = str(out_path.parent / f'{out_path.stem}_ffmpeg2pass')
                     null_out = 'NUL' if os.name == 'nt' else '/dev/null'
+
                     pass1 = [
                         self.ffmpeg, '-y', '-i', input_file,
                         '-map', '0:v:0',
@@ -472,23 +552,28 @@ class App(tk.Tk):
                         '-movflags', '+faststart',
                         '-progress', 'pipe:1', '-nostats', output_file
                     ]
+
                     self.start_time = time.time()
                     code1, log1 = self._run_ffmpeg_progress(pass1, 1, 2)
                     if code1 != 0:
                         raise RuntimeError(log1 or 'Ошибка первого прохода FFmpeg.')
+
                     code2, log2 = self._run_ffmpeg_progress(pass2, 2, 2)
                     if code2 != 0:
                         raise RuntimeError(log2 or 'Ошибка второго прохода FFmpeg.')
 
                     final_size = Path(output_file).stat().st_size / (1024 * 1024) if Path(output_file).exists() else 0
                     overshoot = final_size - target_mb
+
                     if overshoot > TARGET_OVERSHOOT_MB:
                         self.msg_queue.put(('log', f'Автокоррекция: файл вышел больше цели на {overshoot:.2f} MB'))
                         correction_ratio = target_mb / final_size if final_size > 0 else 1.0
                         corrected_video_kbps = max(MIN_VIDEO_KBPS, int(video_kbps * correction_ratio * 0.995))
                         corrected_output = str(out_path.with_name(out_path.stem + '_tmp_corrected' + out_path.suffix))
+
                         self._cleanup_pass_logs(pass_base)
                         common2 = self._build_mp4_common(corrected_video_kbps, preset, threads)
+
                         pass1c = [
                             self.ffmpeg, '-y', '-i', input_file,
                             '-map', '0:v:0',
@@ -505,12 +590,15 @@ class App(tk.Tk):
                             '-movflags', '+faststart',
                             '-progress', 'pipe:1', '-nostats', corrected_output
                         ]
+
                         code1c, log1c = self._run_ffmpeg_progress(pass1c, 1, 2)
                         if code1c != 0:
                             raise RuntimeError(log1c or 'Ошибка корректирующего прохода 1.')
+
                         code2c, log2c = self._run_ffmpeg_progress(pass2c, 2, 2)
                         if code2c != 0:
                             raise RuntimeError(log2c or 'Ошибка корректирующего прохода 2.')
+
                         corrected_size = Path(corrected_output).stat().st_size / (1024 * 1024) if Path(corrected_output).exists() else 0
                         if corrected_size <= final_size and Path(corrected_output).exists():
                             try:
@@ -536,6 +624,7 @@ class App(tk.Tk):
             self.msg_queue.put(('status', 'Готово.'))
             self.msg_queue.put(('details', f'Файл сохранен: {output_file} | Размер: {final_size:.1f} MB | Отклонение: {diff:+.1f} MB'))
             self.msg_queue.put(('done', output_file))
+
         except Exception as e:
             self._notify_error(str(e))
         finally:
